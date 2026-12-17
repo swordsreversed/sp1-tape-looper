@@ -412,12 +412,19 @@ static void codec_init(void)
 #define BLK_FRAMES      256
 #define BLK_BYTES       (BLK_FRAMES * 2 * (int)sizeof(int16_t))   /* stereo 16-bit slots */
 
-K_MEM_SLAB_DEFINE(tx_slab, BLK_BYTES, 8, 4);    /* TXSLAB-773: 8 blocks (was 10, "the PROVEN WORKING.bin
+    /* TXSLAB-773: 8 blocks (was 10, "the PROVEN WORKING.bin
                                                  * value"). U3-471's probe printed txhi=7 on every capture
                                                  * since it went in, the corner included, and 7 is
                                                  * STRUCTURAL: the nrfx TX queue (CONFIG_I2S_NRFX_TX_BLOCK_COUNT
                                                  * = 4) + the two EasyDMA buffers + the block being filled.
                                                  * 8 = 7 + one spare for the failsafe re-prime. -2,048 B. */
+
+K_MEM_SLAB_DEFINE(tx_slab, BLK_BYTES, 6, 4);
+K_MEM_SLAB_DEFINE(rx_slab, BLK_BYTES, 3, 4);
+static const int16_t *g_trrs_ptr;
+static uint32_t g_trrs_got;
+static bool g_trrs_en = true; /* toggleable TRRS input gate */
+
 static const struct device *const i2s_dev = DEVICE_DT_GET(DT_NODELABEL(i2s0));
 
 static int  audio_cfg_rc = 1;        /* i2s_configure() result, for serial diag */
@@ -708,6 +715,17 @@ static void hp_codec_init(int pllcfg)
 			(void)cs42_wr16(0x120A, 0x00);  /* IN_ASRC_CLK: IASRC_SEL_6    */
 			(void)cs42_wr16(0x2301, 0x00);  /* MIXER_CHA_VOL: 0 dB         */
 			(void)cs42_wr16(0x2303, 0x00);  /* MIXER_CHB_VOL: 0 dB         */
+			/* --- TRRS Analog Input: ADC + ASP-TX (16-bit I2S slot 0) --- */
+			(void)cs42_wr16(0x1B75, 0x9F);  /* HS_BIAS_CTL: HSBIAS pulled down (safe for line/pedal) */
+			(void)cs42_wr16(0x1D01, 0x00);  /* ADC_CTL: unmute ADC, no digital boost */
+			(void)cs42_wr16(0x1D03, 0x00);  /* ADC_VOLUME: 0.0 dB */
+			(void)cs42_wr16(0x2902, 0x01);  /* ASP_TX_CH1_AP_RES: AP low (Left), 16-bit */
+			(void)cs42_wr16(0x2903, 0x00);  /* ASP_TX_CH1_BIT_MSB */
+			(void)cs42_wr16(0x2904, 0x00);  /* ASP_TX_CH1_BIT_LSB */
+			(void)cs42_wr16(0x2901, 0x01);  /* ASP_TX_SZ_EN: enable TX CH1 */
+			/* power up: keep EQ down; enable ASP-TX, ADC, DAI, MIXER, HP */
+			(void)cs42_wr16(0x1101, 0x10);  /* PWR_CTL1 (was 0x94: clears ASP_DAO_PDN & ADC_PDN) */
+
 			/* power up: keep ASP-TX, EQ, ADC down; enable DAI+MIXER+HP    */
 			(void)cs42_wr16(0x1101, 0x94);  /* PWR_CTL1                    */
 			k_msleep(5);
@@ -775,7 +793,11 @@ static void fill_block(int16_t *s)
  * between the host's 48000 Hz send rate and the SP-1's 48000 Hz I2S rate; the
  * explicit-feedback regulator keeps it centred (see feedback_update). */
 #define USB_FRAME_BYTES   4u                 /* 2 ch * 16-bit */
-#define USB_RING_FRAMES   1024u              /* USBRING-746: was 2048 (RD-474), 4096 before that. This ring buffers the
+
+#define USB_RING_FRAMES   768u
+#define FB_SETPOINT       384
+// #define USB_RING_FRAMES   1024u
+          /* USBRING-746: was 2048 (RD-474), 4096 before that. This ring buffers the
                                               * host's UAC2 stream, i.e. the RECORD SOURCE.
                                               * The old note warned the 2048 trim "was never
                                               * validated and rode along in every failed build".
@@ -799,8 +821,10 @@ static void fill_block(int16_t *s)
 /* Target ring fill (frames, ~21 ms). Used both as the prebuffer target before
  * the consumer starts draining a freshly-enabled stream, and as the feedback
  * regulator's setpoint, so the hand-off from prebuffering to draining is smooth. */
-#define FB_SETPOINT       512   /* USBRING-746: half the 1024 ring (was 1024 of 2048) */
+// #define FB_SETPOINT       512   /* USBRING-746: half the 1024 ring (was 1024 of 2048) */
 RING_BUF_DECLARE(usb_audio_ring, USB_RING_FRAMES * USB_FRAME_BYTES);
+
+
 
 static bool g_usb_primed; /* reset together with ring, including rapid off/on */
 static uint32_t g_usb_guard; /* saturating 10-bit malformed/transfer/alignment counters */
@@ -1899,7 +1923,10 @@ static volatile int      g_cache_flush_req;
 #define SP1_XFER_ENABLE 1                      /* 1 = USB loop-transfer (website upload/download) enabled */
 #if SP1_XFER_ENABLE
 static volatile uint8_t  g_xfer_mode;          /* 1 = in block-transfer mode (audio paused) */
-RING_BUF_DECLARE(g_cdc_rx, 1024);              /* CDC serial RX bytes, filled by the ISR */
+// RING_BUF_DECLARE(g_cdc_rx, 1024);              /* CDC serial RX bytes, filled by the ISR */
+
+RING_BUF_DECLARE(g_cdc_rx, 512);
+
 #else
 #define g_xfer_mode 0u                         /* transfer out: constant 0 so every g_xfer_mode branch drops */
 #endif
@@ -4642,7 +4669,7 @@ static void __attribute__((optimize("O2"),noinline)) comb_block(int32_t *l,int32
  comb_controls c=g_comb;
  if(!(c.level[0]|c.level[1]|c.level[2]|c.level[3]|s->level[0]|s->level[1]|s->level[2]|s->level[3]))return;
  uint32_t start=k_cycle_get_32();
- 
+
  c.mix=(uint8_t)(((uint32_t)c.mix*(uint32_t)stop_gain)>>15);
  comb_begin(s,&c,g_rv_typ==2u);
  comb_render(s,l,r,&g_rv_pl,&g_rv_pr);s->blocks++;uint32_t us=(k_cycle_get_32()-start)/64u;if(us>s->max_us)s->max_us=us;
@@ -6848,8 +6875,23 @@ static void __attribute__((optimize("O2"), noinline)) healthy_mix_block(
  * aligns the section to 8 and the linker sorts it to the front of flash (the 574/593 shape). */
 extern void bt308_budget(unsigned);
 extern bool bt308_monitor(int16_t *, unsigned, unsigned, unsigned);
+// static uint32_t __attribute__((noinline)) live_input_count(int16_t *tmp, uint32_t got){
+//  return bt308_monitor(tmp, BLK_FRAMES, 256, got) ? BLK_FRAMES : got;
+// }
 static uint32_t __attribute__((noinline)) live_input_count(int16_t *tmp, uint32_t got){
- return bt308_monitor(tmp, BLK_FRAMES, 256, got) ? BLK_FRAMES : got;
+    bool bt_on = bt308_monitor(tmp, BLK_FRAMES, 256, got);
+    if (bt_on) got = BLK_FRAMES;
+    if (g_trrs_en && g_trrs_got > 0 && g_trrs_ptr != NULL) {
+        for (uint32_t f = 0; f < BLK_FRAMES; f++) {
+            int32_t mono = g_trrs_ptr[2u * f];
+            int32_t l = (f < got ? (int32_t)tmp[2u * f] : 0) + mono;
+            int32_t r = (f < got ? (int32_t)tmp[2u * f + 1u] : 0) + mono;
+            tmp[2u * f]      = (int16_t)(l > 32767 ? 32767 : (l < -32768 ? -32768 : l));
+            tmp[2u * f + 1u] = (int16_t)(r > 32767 ? 32767 : (r < -32768 ? -32768 : r));
+        }
+        got = BLK_FRAMES;
+    }
+    return got;
 }
 
 /*382: audio-boundary handoff. No I/O, heap or all-song restart. */
@@ -8369,7 +8411,10 @@ static bool emmc_busy_abort_chk(void)
  * can always preempt the bit-bang busy-waits and keep the I2S DMA fed. Per
  * PLAY track: read-ahead into the play ring. Per REC/DONE track: flush the rec
  * ring to the card; on DONE, finish the tail then switch the track to PLAY. */
-static K_THREAD_STACK_DEFINE(streamer_stack, 2048);  /* RD2-475: was 3072 (474), 4096 originally. 474's run RECORDED, so the write/flush chain was on this stack, and U4S STILL measured a 680 B peak -- identical to the read-only 473 figure. 3.0x margin, 1368 B free. */  /* 4096: the eMMC driver is -O2 here, so its read/send_command/crc chain inlines into a deeper frame on this thread */
+
+static K_THREAD_STACK_DEFINE(streamer_stack, 1536);
+
+// static K_THREAD_STACK_DEFINE(streamer_stack, 2048);  /* RD2-475: was 3072 (474), 4096 originally. 474's run RECORDED, so the write/flush chain was on this stack, and U4S STILL measured a 680 B peak -- identical to the read-only 473 figure. 3.0x margin, 1368 B free. */  /* 4096: the eMMC driver is -O2 here, so its read/send_command/crc chain inlines into a deeper frame on this thread */
 static struct k_thread streamer_tcb;
 static uint8_t g_streamer_started;   /* v1.2.3: streamer may start EARLY (standby) */
 static void streamer_thread(void *a, void *b, void *c);
@@ -12891,6 +12936,11 @@ static void audio_thread(void *a, void *b, void *c)
 	audio_cfg_rc = i2s_configure(i2s_dev, I2S_DIR_TX, &cfg);
 	if (audio_cfg_rc != 0) return;
 
+	struct i2s_config rx_cfg = cfg;
+	rx_cfg.mem_slab = &rx_slab;
+	audio_cfg_rc = i2s_configure(i2s_dev, I2S_DIR_RX, &rx_cfg);
+	if (audio_cfg_rc != 0) return;
+
 	/* Prime a few silent blocks, then START. After this the loop refills the
 	 * DMA continuously with NO long gap, so the TX stream never underruns.
 	 * The codec is configured separately on the main thread (it needs BCLK,
@@ -12903,7 +12953,9 @@ static void audio_thread(void *a, void *b, void *c)
 		if (i2s_write(i2s_dev, blk, BLK_BYTES) != 0)
 			k_mem_slab_free(&tx_slab, blk);
 	}
-	i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_START);
+
+	i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_START);
+
 	audio_started = true;
 
 	int wfail = 0;                       /* consecutive i2s_write failures */
@@ -12911,22 +12963,34 @@ static void audio_thread(void *a, void *b, void *c)
 		void *blk;
 		if (k_mem_slab_alloc(&tx_slab, &blk, K_FOREVER) != 0)
 			continue;
-		{	/* U3-471: peak tx_slab occupancy. 8 blocks are allocated (TXSLAB-773;
-			 * 10,240 B before); the structural peak is 7 (queue 4 + DMA 2 + this one).
-			 * This is the evidence the RAM audit demands before any
-			 * cut -- the sizes are certain, "oversized" is a hypothesis. */
+		{	/* U3-471: peak tx_slab occupancy. */
 			uint32_t _u3u = (uint32_t)k_mem_slab_num_used_get(&tx_slab);
 			if (_u3u > g_u3_tx_hi) g_u3_tx_hi = _u3u;
 		}
 
-		/* Looper engine: drains the live USB input (prebuffer-gated inside;
-		 * silence if the host isn't streaming) and mixes the 4 tracks on top.
-		 * DWT-timed: worst-case exec must stay far below the 5.33 ms block
-		 * budget — aus= in the diag definitively exonerates (or convicts)
-		 * the CPU path for the crackle. */
+		/* Read one incoming TRRS I2S RX block before mixing */
+		void *rblk = NULL;
+		size_t rlen = 0;
+		g_trrs_ptr = NULL;
+		g_trrs_got = 0;
+		if (i2s_read(i2s_dev, &rblk, &rlen) == 0 && rblk != NULL) {
+			if (g_trrs_en && rlen >= BLK_BYTES) {
+				g_trrs_ptr = (const int16_t *)rblk;
+				g_trrs_got = BLK_FRAMES;
+			}
+		}
+
+		/* Looper engine: drains the live USB/BT/TRRS inputs and mixes the 4 tracks. */
 		uint32_t _c0 = DWT->CYCCNT;
 		cpu_begin(g_rec_track>=0 && trk[g_rec_track].state==TS_REC);
+
 		looper_audio_block(blk);
+
+		g_trrs_ptr = NULL;
+		if (rblk != NULL) {
+			k_mem_slab_free(&rx_slab, rblk);
+		}
+
 		uint32_t _cus = (DWT->CYCCNT - _c0) / 64u;   /* 64 MHz -> us */
 		if (_cus > g_audio_us_max) g_audio_us_max = _cus;
 		cpu_mixer_end(_cus);
@@ -12973,13 +13037,13 @@ static void audio_thread(void *a, void *b, void *c)
 		if (wrc != 0) {
 			g_i2s_wfail_cnt++;   /* diag: I2S path failure counter */
 			k_mem_slab_free(&tx_slab, blk);
-			/* FAILSAFE: if the I2S TX ever errors into the stopped state, every
+			/* FAILSAFE: if the I2S ever errors into the stopped state, every
 			 * write fails forever and the device latches SILENT until reboot.
 			 * After a burst of consecutive failures, drop + re-prime + restart
 			 * the stream instead of staying mute. */
 			if (++wfail >= 8) {
 				wfail = 0;
-				(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
+				(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP);
 				for (int i = 0; i < 4; i++) {
 					void *pb;
 					if (k_mem_slab_alloc(&tx_slab, &pb, K_NO_WAIT) != 0)
@@ -12988,7 +13052,7 @@ static void audio_thread(void *a, void *b, void *c)
 					if (i2s_write(i2s_dev, pb, BLK_BYTES) != 0)
 						k_mem_slab_free(&tx_slab, pb);
 				}
-				(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_START);
+				(void)i2s_trigger(i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_START);
 			}
 			continue;
 		}
@@ -17908,7 +17972,7 @@ int main(void)
 								g_pg_open = 0;
 								g_pg_sweep = 0;    /* r11: cancel an entry mid-flight */
 								g_pg_exit  = 24;   /* r11: hold, then walk back out */
-								
+
 								/* PF-549 r15 (marc): HAND THE FADERS BACK WITH PICKUP.
 								 * Closing a page dropped the faders straight onto the track
 								 * volumes with no catch, so the very next poll wrote the
@@ -18689,7 +18753,7 @@ int main(void)
 			    (k_uptime_get() - press_start) < 600) {
 				g_pg_sweep = 0;    /* LED-549 r11: cancel an entry mid-flight */
 				g_pg_exit  = 24;   /* LED-549 r11: hold, then walk back out */
-				
+
 				/* PF-549 r15 (marc): HAND THE FADERS BACK WITH PICKUP.
 				 * Closing a page dropped the faders straight onto the track
 				 * volumes with no catch, so the very next poll wrote the

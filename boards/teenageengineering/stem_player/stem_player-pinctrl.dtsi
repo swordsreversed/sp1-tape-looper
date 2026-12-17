@@ -27,14 +27,16 @@
 		group1 {
 			psels = <NRF_PSEL(I2S_SCK_S, 0, 12)>,   /* P0.12 BCLK in (osc-driven) */
 				<NRF_PSEL(I2S_LRCK_S, 0, 11)>,  /* P0.11 LRCK in (CS42L42 master) */
-				<NRF_PSEL(I2S_SDOUT, 1, 9)>;    /* P1.09 audio data out */
+				<NRF_PSEL(I2S_SDOUT, 1, 9)>,    /* P1.09 audio data out */
+				<NRF_PSEL(I2S_SDIN, 1, 8)>;     /* P1.08 audio data in (CS42L42 SDOUT) */
 		};
 	};
 	i2s0_sleep: i2s0_sleep {
 		group1 {
 			psels = <NRF_PSEL(I2S_SCK_S, 0, 12)>,
 				<NRF_PSEL(I2S_LRCK_S, 0, 11)>,
-				<NRF_PSEL(I2S_SDOUT, 1, 9)>;
+				<NRF_PSEL(I2S_SDOUT, 1, 9)>,
+				<NRF_PSEL(I2S_SDIN, 1, 8)>;
 			low-power-enable;
 		};
 	};
